@@ -12,7 +12,7 @@ class Recognition : public QDialog {
 public:
     Recognition(const QString& path, double position, QWidget* parent);
     ~Recognition() override;
-    QString title, artist;
+    QString title, artist, album;
 
 private:
     void listen();

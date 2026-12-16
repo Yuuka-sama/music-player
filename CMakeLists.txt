@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(MyPlayer VERSION 0.1.0)
+project(MyPlayer VERSION 0.6.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,6 +44,7 @@ find_package(Qt6 COMPONENTS Widgets Network Concurrent QUIET)
 if(Qt6_FOUND)
     add_library(player_widgets STATIC
         src/MainWindow.cpp
+        src/SongList.cpp
         src/MusicPlayer.cpp
         src/PlayerArt.cpp
         src/Track.cpp
@@ -72,6 +73,7 @@ if(Qt6_FOUND)
     endif()
 
     if(WIN32)
+        target_link_libraries(player_widgets PRIVATE dwmapi)
         get_target_property(qt_bin Qt6::qmake IMPORTED_LOCATION)
         get_filename_component(qt_bin "${qt_bin}" DIRECTORY)
         get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)

@@ -5,18 +5,27 @@
 #include <QWidget>
 
 enum class Glyph { Wave, Plus, Library, List, Add, Mic, Prev, Next, Back, Forward,
-                   Play, Pause, Left, Right, Volume, Mute, More, Music };
+                   Play, Pause, Left, Right, Volume, Mute, More, Music, Album, Author };
 QIcon symbol(Glyph glyph, QColor color = QColor("#ffedef"));
+#ifdef Q_OS_WIN
+bool applyTitleBarTheme(QWidget& window);
+#endif
+
+class QLabel;
+class QPushButton;
 
 class Cover : public QWidget {
 public:
-    using QWidget::QWidget;
-    void setImage(const QImage& image);
+    explicit Cover(QWidget* parent);
+    void setImage(const QImage& image, bool hasSong = true);
+    QPushButton* importButton() const { return import_; }
     const QImage& image() const { return art_; }
 protected:
     void paintEvent(QPaintEvent*) override;
 private:
     QImage art_;
+    QLabel* placeholder_;
+    QPushButton* import_;
 };
 
 class Stage : public QWidget {

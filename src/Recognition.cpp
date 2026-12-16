@@ -166,8 +166,9 @@ void Recognition::upload(const QByteArray& pcm) {
             const auto result = data["result"].toObject();
             title = result["title"].toString();
             artist = result["artist"].toString();
+            album = result["album"].toString().trimmed();
             busy(title.isEmpty() ? QString("没有找到匹配的歌曲，请换一段试试。")
-                                 : title + "\n" + artist, false);
+                                 : title + "\n" + artist + (album.isEmpty() ? "" : " · " + album), false);
             apply_->setVisible(fromSong_ && !title.isEmpty());
         }
     });

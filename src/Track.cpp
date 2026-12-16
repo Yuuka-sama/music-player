@@ -1,6 +1,11 @@
 #include "Track.h"
 
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFileInfo>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSettings>
 #include <algorithm>
 #include <cmath>
 
@@ -39,10 +44,40 @@ QString clockText(double seconds) {
     return QString("%1:%2").arg(t / 60, 2, 10, QChar('0')).arg(t % 60, 2, 10, QChar('0'));
 }
 
+QStringList Track::authors() const {
+    static const QRegularExpression separator(R"([;；、]|\s+/\s+)");
+    QStringList names;
+    auto append = [&](const QString& credit) {
+        for (auto name : credit.split(separator, Qt::SkipEmptyParts)) {
+            name = name.trimmed();
+            if (!name.isEmpty() && !names.contains(name, Qt::CaseInsensitive))
+                names.append(name);
+        }
+    };
+    append(artist);
+    for (const auto& credit : credits) append(credit);
+    return names;
+}
+
+void Track::mergeTags(const Track& file) {
+    if (album.isEmpty()) album = file.album;
+    if (artist.isEmpty()) artist = file.artist;
+    credits = file.credits;
+    disc = file.disc;
+    number = file.number;
+}
+
 Track readTrack(const QString& path) {
     Input input(path);
     if (input.index < 0) return {};
     Track track{path, input.tag("title"), input.tag("artist")};
+    track.album = input.tag("album");
+    track.disc = input.tag("disc").section('/',0,0).toInt();
+    track.number = input.tag("track").section('/',0,0).toInt();
+    for (auto tag : {"author", "composer"}) {
+        const auto name = input.tag(tag);
+        if (!name.isEmpty()) track.credits.append(name);
+    }
     if (track.artist.isEmpty()) track.artist = input.tag("album_artist");
     const QString name = QFileInfo(path).completeBaseName();
     const auto split = name.indexOf(" - ");
@@ -54,7 +89,29 @@ Track readTrack(const QString& path) {
     return track;
 }
 
+// Use the same canonical audio path as the library, never a shared folder cover.
+static QString trackCoverFile(const QString& path) {
+    static const QDir folder = QFileInfo(QSettings(QSettings::IniFormat, QSettings::UserScope,
+        "MyPlayer", "library").fileName()).dir();
+    const auto key = QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return folder.filePath("covers/" + QString::fromLatin1(key) + ".png");
+}
+
+bool saveTrackCover(const QString& path, const QImage& image) {
+    if (path.isEmpty() || image.isNull()) return false;
+    const QString file = trackCoverFile(path);
+    if (!QFileInfo(file).dir().mkpath(".")) return false;
+    QSaveFile out(file);
+    return out.open(QIODevice::WriteOnly) && image.save(&out,"PNG") && out.commit();
+}
+
 QImage readCover(const QString& path) {
+    if (path.isEmpty()) return {};
+    const auto file = trackCoverFile(path);
+    if (QFileInfo::exists(file)) {
+        QImage image(file);
+        if (!image.isNull()) return image;
+    }
     Input input(path);
     if (input.index < 0) return {};
     for (unsigned i = 0; i < input.format->nb_streams; ++i) {
@@ -70,6 +127,13 @@ QImage readCover(const QString& path) {
         if (!image.isNull()) return image;
     }
     return {};
+}
+
+QImage coverThumbnail(const QImage& art) {
+    if (art.isNull()) return {};
+    const int side = std::min(art.width(),art.height());
+    return art.copy((art.width()-side)/2,(art.height()-side)/2,side,side)
+              .scaled(76,76,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
 }
 
 // Decode only a short mono excerpt. No source filename, tags or artwork leave the player.

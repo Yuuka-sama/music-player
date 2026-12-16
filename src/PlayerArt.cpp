@@ -1,9 +1,31 @@
 #include "PlayerArt.h"
 
+#include <QLabel>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
+#include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <QGuiApplication>
+#include <qt_windows.h>
+#include <dwmapi.h>
+
+bool applyTitleBarTheme(QWidget& window) {
+    if (QGuiApplication::platformName() != "windows") return false;
+    const HWND hwnd = reinterpret_cast<HWND>(window.winId());
+    // The bundled MinGW headers predate the Windows 11 DWM attribute names.
+    constexpr DWORD darkMode = 20, borderColor = 34, captionColor = 35, textColor = 36;
+    const BOOL dark = TRUE;
+    const COLORREF background = RGB(36,13,22), foreground = RGB(255,241,243);
+    DwmSetWindowAttribute(hwnd,darkMode,&dark,sizeof(dark));
+    const auto caption = DwmSetWindowAttribute(hwnd,captionColor,&background,sizeof(background));
+    const auto border = DwmSetWindowAttribute(hwnd,borderColor,&background,sizeof(background));
+    const auto text = DwmSetWindowAttribute(hwnd,textColor,&foreground,sizeof(foreground));
+    return SUCCEEDED(caption) && SUCCEEDED(border) && SUCCEEDED(text);
+}
+#endif
 
 QIcon symbol(Glyph glyph, QColor color) {
     QPixmap pixmap(96, 96);
@@ -26,6 +48,15 @@ QIcon symbol(Glyph glyph, QColor color) {
     case Glyph::Plus: line(5,12,19,12); line(12,5,12,19); break;
     case Glyph::Library:
         line(4,4,4,20); line(9,4,9,20); line(14,5,20,19); break;
+    case Glyph::Album:
+        p.drawEllipse(QPointF(12,12),9.5,9.5);
+        p.drawEllipse(QPointF(12,12),2.5,2.5);
+        p.drawArc(QRectF(5.5,5.5,13,13),100*16,65*16);
+        break;
+    case Glyph::Author:
+        p.drawEllipse(QPointF(12,7),4,4);
+        p.drawArc(QRectF(4,14,16,13),0,180*16);
+        break;
     case Glyph::List:
     case Glyph::Add:
         line(3,5,20,5); line(3,11,14,11); line(3,17,10,17);
@@ -81,8 +112,34 @@ QIcon symbol(Glyph glyph, QColor color) {
     return icon;
 }
 
-void Cover::setImage(const QImage& image) {
+Cover::Cover(QWidget* parent) : QWidget(parent) {
+    auto* layout = new QVBoxLayout(this);
+    layout->setSpacing(18);
+    placeholder_ = new QLabel("暂无歌曲封面",this);
+    placeholder_->setStyleSheet("color:#edbcc6; font-size:18px; letter-spacing:2px;");
+    import_ = new QPushButton(symbol(Glyph::Plus)," 导入封面",this);
+    import_->setObjectName("importCover");
+    import_->setAccessibleName("导入封面");
+    import_->setToolTip("选择一张图片作为这首歌的封面");
+    import_->setCursor(Qt::PointingHandCursor);
+    import_->setFixedSize(128,38);
+    import_->setStyleSheet(R"(
+        QPushButton { color:#fff1f3; background:rgba(255,174,192,32);
+                      border:1px solid rgba(255,196,209,105); border-radius:19px; font-size:14px; }
+        QPushButton:hover { background:#923549; }
+        QPushButton:pressed { background:#742338; }
+    )");
+    layout->addStretch();
+    layout->addWidget(placeholder_,0,Qt::AlignHCenter);
+    layout->addWidget(import_,0,Qt::AlignHCenter);
+    layout->addStretch();
+    setImage({},false);
+}
+
+void Cover::setImage(const QImage& image, bool hasSong) {
     art_ = image;
+    placeholder_->setVisible(art_.isNull());
+    import_->setVisible(hasSong && art_.isNull());
     setAccessibleName(art_.isNull() ? "暂无歌曲封面" : "歌曲封面");
     update();
 }
@@ -99,12 +156,6 @@ void Cover::paintEvent(QPaintEvent*) {
         p.setPen(border);
         p.setBrush(QColor(255, 209, 216, 9));
         p.drawRoundedRect(box, 18, 18);
-        auto font = p.font();
-        font.setPixelSize(std::clamp(s / 22, 15, 24));
-        font.setLetterSpacing(QFont::AbsoluteSpacing, 2);
-        p.setFont(font);
-        p.setPen(QColor("#edbcc6"));
-        p.drawText(box, Qt::AlignCenter, "暂无歌曲封面");
         return;
     }
     p.setPen(Qt::NoPen);
