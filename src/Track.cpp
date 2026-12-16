@@ -16,6 +16,17 @@ extern "C" {
 }
 
 namespace {
+bool damaged(const QString& text) {
+    // A question mark at the end of a title can be intentional.
+    return text.contains(QChar::ReplacementCharacter) || text == "?" || text.contains("??");
+}
+
+bool placeholder(const QString& text) {
+    return text == "未知标题" || text == "未知艺术家" || text == "未知歌手" ||
+           text == "未知专辑" || text.compare("Unknown Artist",Qt::CaseInsensitive)==0 ||
+           text.compare("Unknown Album",Qt::CaseInsensitive)==0;
+}
+
 struct Input {
     AVFormatContext* format = nullptr;
     int index = -1;
@@ -32,9 +43,21 @@ struct Input {
     ~Input() { avformat_close_input(&format); }
 
     QString tag(const char* name) const {
-        auto* entry = av_dict_get(format->metadata, name, nullptr, 0);
-        if (!entry) entry = av_dict_get(format->streams[index]->metadata, name, nullptr, 0);
-        return entry ? QString::fromUtf8(entry->value).trimmed() : QString();
+        // WAV can expose both lossy RIFF INFO and Unicode ID3 under the same key.
+        // FFmpeg converts the readable values to UTF-8, retaining duplicate keys.
+        QString best;
+        for (const auto* tags : {format->metadata, format->streams[index]->metadata}) {
+            const AVDictionaryEntry* entry = nullptr;
+            while ((entry = av_dict_get(tags,name,entry,0))) {
+                const auto value = QString::fromUtf8(entry->value).trimmed();
+                if (value.isEmpty() || damaged(value) || placeholder(value)) continue;
+                if (best.isEmpty()) best = value;
+                if (std::any_of(value.cbegin(),value.cend(),[](QChar c){ return c.unicode() > 127; }))
+                    return value;
+            }
+            if (!best.isEmpty()) break;
+        }
+        return best;
     }
 };
 }
@@ -59,12 +82,23 @@ QStringList Track::authors() const {
     return names;
 }
 
+bool Track::needsTagRepair() const {
+    return damaged(title) || damaged(artist) || damaged(album) ||
+           std::any_of(credits.cbegin(),credits.cend(),damaged);
+}
+
 void Track::mergeTags(const Track& file) {
-    if (album.isEmpty()) album = file.album;
-    if (artist.isEmpty()) artist = file.artist;
-    credits = file.credits;
-    disc = file.disc;
-    number = file.number;
+    // Retain good library values, including corrections saved by recognition.
+    auto repair = [](QString& saved, const QString& source) {
+        if (saved.isEmpty() || damaged(saved) || placeholder(saved)) saved = source;
+    };
+    repair(title,file.title);
+    repair(artist,file.artist);
+    repair(album,file.album);
+    if (credits.isEmpty() || std::any_of(credits.cbegin(),credits.cend(),damaged))
+        credits = file.credits;
+    if (!disc) disc = file.disc;
+    if (!number) number = file.number;
 }
 
 Track readTrack(const QString& path) {
@@ -83,7 +117,12 @@ Track readTrack(const QString& path) {
     const auto split = name.indexOf(" - ");
     if (track.title.isEmpty())
         track.title = split > 0 ? name.mid(split + 3).trimmed() : name;
-    if (track.artist.isEmpty() && split > 0) track.artist = name.left(split).trimmed();
+    if (track.artist.isEmpty() && split > 0) {
+        const auto prefix = name.left(split).trimmed();
+        bool trackNumber = false;
+        prefix.toInt(&trackNumber);
+        if (!trackNumber) track.artist = prefix;
+    }
     if (input.format->duration > 0)
         track.duration = double(input.format->duration) / AV_TIME_BASE;
     return track;

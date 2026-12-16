@@ -13,6 +13,7 @@ struct Track {
     int importBatch = 0;
 
     QStringList authors() const;
+    bool needsTagRepair() const;
     void mergeTags(const Track& file);
 };
 

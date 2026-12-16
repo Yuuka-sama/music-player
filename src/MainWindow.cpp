@@ -31,6 +31,7 @@
 #include <QSlider>
 #include <QStyledItemDelegate>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QWheelEvent>
 #include <QtConcurrentRun>
 #include <algorithm>
@@ -42,6 +43,7 @@ const QString all = "全部歌曲";
 const QString unknownAlbum = "未知专辑";
 const QString unknownAuthor = "未知作者";
 const QColor accent("#ff8294");
+constexpr int coverShare = 54;
 
 QPushButton* button(QWidget* parent, Glyph icon, const QString& hint, int size, int extent = 38) {
     auto* b = new QPushButton(parent);
@@ -62,6 +64,16 @@ QLabel* label(const QString& text, int size, const QString& color, bool bold = f
                      .arg(size).arg(color).arg(bold ? 600 : 400));
     return l;
 }
+
+// Use the gap beside the cover and the right margin for the outer waveform.
+// Both sides have 38 px of clearance. Leave at least 8 px at full amplitude.
+class HeadphoneRow final : public QHBoxLayout {
+public:
+    void setGeometry(const QRect& rect) override {
+        const int extra = std::min(30, qRound(rect.width() * .15));
+        QHBoxLayout::setGeometry(rect.adjusted(-extra,0,extra,0));
+    }
+};
 
 // Seek on a click anywhere on the groove, with a scrub preview during dragging.
 class Slider : public QSlider {
@@ -316,18 +328,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     auto* root = new QWidget(this);
     setCentralWidget(root);
-    auto* row = new QHBoxLayout(root);
-    row->setSpacing(0); row->setContentsMargins(0,0,0,0);
     sidebar_ = new QWidget(root);
     stage_ = new Stage(root);
-    row->addWidget(sidebar_);
-    row->addWidget(stage_,1);
     setupSidebar();
     setupStage();
     collapse_ = button(root,Glyph::Left,"收起歌曲列表",16,20);
     collapse_->setObjectName("collapse");
     collapse_->setFixedHeight(54);
-    connect(collapse_,&QPushButton::clicked,this,[this]{setCollapsed(!sidebar_->isHidden());});
+    sidebarMotion_ = new QVariantAnimation(this);
+    sidebarMotion_->setObjectName("sidebarMotion");
+    sidebarMotion_->setDuration(500);
+    sidebarMotion_->setEasingCurve(QEasingCurve::InOutSine);
+    sidebarMotion_->setStartValue(0.);
+    sidebarMotion_->setEndValue(1.);
+    connect(sidebarMotion_,&QVariantAnimation::valueChanged,this,&MainWindow::layoutPlayer);
+    connect(collapse_,&QPushButton::clicked,this,[this]{setCollapsed(!collapsed_);});
     setCollapsed(settings_.value("collapsed",false).toBool());
     loadLibrary();
 
@@ -582,15 +597,19 @@ void MainWindow::setupStage() {
     outer->addLayout(body,1);
     cover_ = new Cover(stage_);
     connect(cover_->importButton(),&QPushButton::clicked,this,&MainWindow::importCover);
-    body->addWidget(cover_,54);
+    body->addWidget(cover_,coverShare);
     auto* deck = new QVBoxLayout;
-    body->addLayout(deck,46);
+    body->addLayout(deck,100-coverShare);
     deck->setSpacing(0);
     deck->addStretch(1);
     headphones_ = new Headphones(stage_);
+    headphones_->setObjectName("headphones");
     headphones_->setMinimumHeight(155);
-    headphones_->setMaximumHeight(320);
-    deck->addWidget(headphones_,5);
+    headphones_->setMaximumHeight(416);
+    auto* headphoneRow = new HeadphoneRow;
+    headphoneRow->addWidget(headphones_);
+    // With one stretch above and below, 26/28 is 1.30 times the old 5/7.
+    deck->addLayout(headphoneRow,26);
     deck->addSpacing(23);
     auto* info = new QHBoxLayout;
     auto* names = new QVBoxLayout;
@@ -649,19 +668,43 @@ void MainWindow::setupStage() {
 }
 
 void MainWindow::setCollapsed(bool collapsed) {
-    sidebar_->setVisible(!collapsed);
-    collapse_->setIcon(symbol(collapsed ? Glyph::Right : Glyph::Left));
-    collapse_->setToolTip(collapsed ? "展开歌曲列表" : "收起歌曲列表");
-    collapse_->move(collapsed ? 0 : sidebar_->width()-10,(height()-collapse_->height())/2);
-    collapse_->raise();
+    collapsed_ = collapsed;
+    const QString hint = collapsed ? "展开歌曲列表" : "收起歌曲列表";
+    collapse_->setToolTip(hint);
+    collapse_->setAccessibleName(hint);
+    if (!isVisible()) {
+        // Restore the saved position before the first frame.
+        sidebarMotion_->setCurrentTime(collapsed ? sidebarMotion_->duration() : 0);
+        layoutPlayer();
+        return;
+    }
     settings_.setValue("collapsed",collapsed);
-    if (!collapsed) QTimer::singleShot(0,this,&MainWindow::loadVisibleCovers);
-    QTimer::singleShot(0,this,&MainWindow::updateLabels);
+    // Reversing a running timeline keeps its current position.
+    sidebarMotion_->setDirection(collapsed ? QAbstractAnimation::Forward : QAbstractAnimation::Backward);
+    if (sidebarMotion_->state()==QAbstractAnimation::Stopped) sidebarMotion_->start();
+}
+
+void MainWindow::layoutPlayer() {
+    const qreal progress = sidebarMotion_->currentValue().toReal();
+    const int travel = sidebar_->width();
+    const int edge = qRound(travel*(1.-progress));
+    const auto area = centralWidget()->rect();
+    const bool opening = sidebar_->isHidden() && edge>0;
+    sidebar_->setGeometry(edge-travel,0,travel,area.height());
+    sidebar_->setVisible(edge>0);
+    stage_->setGeometry(area.adjusted(edge,0,0,0));
+    collapse_->move(std::max(0,edge-collapse_->width()/2),(area.height()-collapse_->height())/2);
+    collapse_->setIcon(symbol(Glyph::Left,QColor("#ffedef"),180.*progress));
+    const int coverTravel = qRound(travel*coverShare/100.);
+    cover_->setWidthTransition(progress,coverTravel);
+    headphones_->setWidthTransition(progress,travel-coverTravel);
+    if (opening) QTimer::singleShot(0,this,&MainWindow::loadVisibleCovers);
+    updateLabels();
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event) {
     QMainWindow::resizeEvent(event);
-    collapse_->move(collapse_->x(),(height()-collapse_->height())/2);
+    layoutPlayer();
     QTimer::singleShot(0,this,&MainWindow::updateLabels);
 }
 
@@ -769,7 +812,8 @@ void MainWindow::loadLibrary() {
         t.disc = obj["disc"].toInt();
         t.number = obj["number"].toInt();
         t.importBatch = obj["batch"].toInt();
-        if (!obj.contains("album") || obj["pending"].toBool()) unscanned_.insert(t.path);
+        if (!obj.contains("album") || obj["pending"].toBool() || t.needsTagRepair())
+            unscanned_.insert(t.path);
         tracks_[t.path] = t;
         lists_[all].append(t.path);
     }

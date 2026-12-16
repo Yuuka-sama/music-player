@@ -19,6 +19,7 @@ class QMenu;
 class QButtonGroup;
 class QLineEdit;
 class SongList;
+class QVariantAnimation;
 
 class MainWindow : public QMainWindow {
 public:
@@ -69,6 +70,7 @@ private:
     void tick();
     void recognize();
     void setCollapsed(bool collapsed);
+    void layoutPlayer();
 
     MusicPlayer player_;
     QSettings settings_{QSettings::IniFormat, QSettings::UserScope, "MyPlayer", "library"};
@@ -86,6 +88,8 @@ private:
     int previousVolume_ = 80;
 
     QWidget* sidebar_;
+    QVariantAnimation* sidebarMotion_;
+    bool collapsed_ = false;
     QWidget* playlistHeader_;
     QButtonGroup* tabs_;
     QLineEdit* filter_;

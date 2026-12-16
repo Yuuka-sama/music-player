@@ -21,6 +21,7 @@
 #include <QTest>
 #include <QThreadPool>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -62,7 +63,7 @@ static void dragSong(QListWidget* songs, int from, int to) {
 
 // Start with isolated left audio, then play stereo. Use a short intro to exercise advance.
 static bool tone(const QString& path, int seconds, const QString& album = {},
-                 const QString& artist = {}, int number = 0) {
+                 const QString& artist = {}, int number = 0, const QString& title = {}) {
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly)) return false;
     QDataStream s(&file);
@@ -81,6 +82,7 @@ static bool tone(const QString& path, int seconds, const QString& album = {},
         };
         tag("IPRD",album);
         tag("IART",artist);
+        if (!title.isEmpty()) tag("INAM",title);
         tag("ITRK",QString::number(number)+"/12");
     }
     quint32 bytes = seconds * 44100 * 4;
@@ -100,6 +102,35 @@ static bool tone(const QString& path, int seconds, const QString& album = {},
         s << qint16(16000*std::sin(i*.065)*std::sin(i*.004))
           << qint16(i<44100 ? 0 : 13000*std::sin(i*.073)*std::cos(i*.008));
     return s.status() == QDataStream::Ok;
+}
+
+// Add a second set of WAV metadata as UTF-8 ID3v2.4 text frames.
+static bool appendUnicodeTags(const QString& path) {
+    QByteArray frames;
+    auto sizeBytes = [](int n) {
+        QByteArray result(4,0);
+        for (int i=3;i>=0;--i,n>>=7) result[i]=char(n & 127);
+        return result;
+    };
+    auto frame = [&](const char* name, const QString& value) {
+        const QByteArray data = QByteArray(1,3) + value.toUtf8();
+        frames += QByteArray(name) + sizeBytes(data.size()) + QByteArray(2,0) + data;
+    };
+    frame("TIT2","星の海");
+    frame("TPE1","月と風");
+    frame("TALB","夜の曲集");
+    const auto id3 = QByteArray("ID3\4\0\0",6) + sizeBytes(frames.size()) + frames;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadWrite) || !file.seek(file.size())) return false;
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    s.writeRawData("id3 ",4);
+    s << quint32(id3.size());
+    s.writeRawData(id3.constData(),id3.size());
+    if (id3.size()%2) s << quint8(0);
+    if (!file.seek(4)) return false;
+    s << quint32(file.size()-8);
+    return s.status()==QDataStream::Ok;
 }
 
 int main(int argc, char** argv) {
@@ -127,6 +158,28 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
+    {
+        Headphones headphones;
+        headphones.setAttribute(Qt::WA_TranslucentBackground);
+        headphones.resize(328,252);
+        auto render = [&] { return headphones.grab().toImage(); };
+        const auto silent = render();
+        MusicPlayer::Levels loud;
+        loud.left.fill(1.f);
+        loud.right.fill(1.f);
+        for (int i=0;i<12;++i) headphones.sample(loud);
+        const auto peak = render();
+        CHECK(peak.save("headphones-peak.png"));
+        // The centre bar extends 70 design pixels above its idle height, up from 35.
+        auto alpha = [&](int y) { return peak.pixelColor(QPoint(164,y)*peak.devicePixelRatio()).alpha(); };
+        CHECK(alpha(92)>200 && alpha(88)==0 && alpha(232)>200 && alpha(236)==0);
+        for (int x=0;x<peak.width();++x)
+            CHECK(!peak.pixelColor(x,0).alpha() && !peak.pixelColor(x,peak.height()-1).alpha());
+        for (int y=0;y<peak.height();++y)
+            CHECK(!peak.pixelColor(0,y).alpha() && !peak.pixelColor(peak.width()-1,y).alpha());
+        for (int i=0;i<32;++i) headphones.sample({});
+        CHECK(render()==silent);
+    }
     const QString song = dir.filePath("林间 - 落日余晖.wav");
     const QString intro = dir.filePath("Intro.wav");
     CHECK(tone(song,16) && tone(intro,1));
@@ -135,6 +188,41 @@ int main(int argc, char** argv) {
     CHECK(readSongSample(song,1).size() == 320000);
     CHECK(!QFile::exists(":/reference.png"));
     CHECK(readCover(song).isNull());
+    {
+        const auto dual = dir.filePath("07 - filename.wav");
+        CHECK(tone(dual,1,"?? Vol.1","Band??",7,"07 - ??"));
+        const auto fallback = readTrack(dual);
+        CHECK(fallback.title=="filename" && fallback.artist.isEmpty() && fallback.album.isEmpty());
+        CHECK(appendUnicodeTags(dual));
+        const auto recovered = readTrack(dual);
+        CHECK(recovered.title=="星の海" && recovered.album=="夜の曲集" && recovered.artist=="月と風");
+        CHECK(!recovered.needsTagRepair() && recovered.number==7);
+        Track edited{dual,"Ready?","自定义歌手"};
+        edited.album = QString("Music %1").arg(QChar::ReplacementCharacter);
+        edited.disc=2;
+        CHECK(edited.needsTagRepair());
+        edited.mergeTags(recovered);
+        CHECK(!edited.needsTagRepair() && edited.title=="Ready?" && edited.artist=="自定义歌手");
+        CHECK(edited.album=="夜の曲集" && edited.disc==2);
+        QSettings settings(QSettings::IniFormat,QSettings::UserScope,"MyPlayer","library");
+        QJsonObject entry{{"path",dual},{"title","07 - ??"},{"artist","Band??"},{"album","?? Vol.1"},{"batch",9}};
+        QJsonObject lists{{"收藏",QJsonArray{dual}}};
+        settings.setValue("library",QJsonDocument(QJsonObject{{"tracks",QJsonArray{entry}},
+            {"lists",lists},{"selected","收藏"}}).toJson());
+        settings.sync();
+        {
+            MainWindow w;
+            auto* songs = w.findChild<QListWidget*>("songs");
+            CHECK(QTest::qWaitFor([&]{return songs->count()==1 && songs->item(0)->text()=="星の海";},4000));
+        }
+        settings.sync();
+        const auto saved = QJsonDocument::fromJson(settings.value("library").toByteArray()).object();
+        const auto repaired = saved["tracks"].toArray().first().toObject();
+        CHECK(repaired["artist"]=="月と風" && repaired["album"]=="夜の曲集" && repaired["batch"]==9);
+        CHECK(saved["lists"].toObject()==lists && saved["selected"]=="收藏");
+        settings.clear();
+        settings.sync();
+    }
     {
         Cover cover(nullptr);
         cover.resize(360,360);
@@ -180,6 +268,22 @@ int main(int argc, char** argv) {
         w.show();
         QTest::qWait(120);
         CHECK(w.grab().save("empty.png"));
+        auto* icon = w.findChild<QWidget*>("headphones");
+        CHECK(icon && icon->isVisible());
+        const auto iconScale = [icon]{ return std::min(icon->width()/328.,icon->height()/252.); };
+        const auto largeScale = iconScale();
+        w.resize(940,570);
+        QTest::qWait(50);
+        const auto compactScale = iconScale();
+        w.resize(1920,1080);
+        QTest::qWait(50);
+        qInfo("Headphone scales at default, compact and large sizes: %.3f %.3f %.3f",
+              largeScale,compactScale,iconScale());
+        CHECK(std::abs(largeScale-1.30*277/252.)<.03);
+        CHECK(std::abs(compactScale-1.30*184/252.)<.03);
+        CHECK(std::abs(iconScale()-416/252.)<.01);
+        w.resize(1230,700);
+        QTest::qWait(50);
         CHECK(!w.findChild<QPushButton*>("importCover")->isVisible());
         {
             Recognition d({},0,&w);
@@ -232,9 +336,24 @@ int main(int argc, char** argv) {
         w.resize(940,570);
         QTest::qWait(150);
         CHECK(w.grab().save("compact.png"));
-        w.findChild<QPushButton*>("collapse")->click();
-        QTest::qWait(100);
-        CHECK(!songs->isVisible());
+        auto* toggle = w.findChild<QPushButton*>("collapse");
+        auto* side = w.findChild<QWidget*>("side");
+        auto* motion = w.findChild<QVariantAnimation*>("sidebarMotion");
+        CHECK(motion && toggle && side && motion->duration()==500);
+        const auto openWidth = side->width();
+        const auto pausedAt = slider->value();
+        toggle->click();
+        motion->setCurrentTime(250);
+        CHECK(side->x()==-openWidth/2 && side->width()==openWidth && songs->isVisible());
+        CHECK(toggle->geometry().center().x()+1==openWidth/2);
+        CHECK(w.grab().save("sidebar-midpoint.png"));
+        toggle->click();
+        CHECK(side->x()==-openWidth/2 && motion->direction()==QAbstractAnimation::Backward);
+        CHECK(QTest::qWaitFor([&]{return motion->state()==QAbstractAnimation::Stopped;},1200));
+        CHECK(side->x()==0 && songs->isVisible());
+        toggle->click();
+        CHECK(QTest::qWaitFor([&]{return motion->state()==QAbstractAnimation::Stopped;},1200));
+        CHECK(!songs->isVisible() && toggle->x()==0 && slider->value()==pausedAt);
         CHECK(w.grab().save("collapsed.png"));
     }
     {
@@ -246,6 +365,15 @@ int main(int argc, char** argv) {
         CHECK(lists->currentItem()->text()=="夜间漫游");
         CHECK(w.findChild<QListWidget*>("songs")->count()==2);
         CHECK(lists->isHidden() || !lists->isVisible());
+        auto* motion = w.findChild<QVariantAnimation*>("sidebarMotion");
+        CHECK(motion->state()==QAbstractAnimation::Stopped && motion->currentTime()==500);
+        w.findChild<QPushButton*>("collapse")->click();
+        motion->setCurrentTime(250);
+        w.resize(1100,800);
+        QTest::qWait(40);
+        CHECK(lists->isVisible());
+        CHECK(QTest::qWaitFor([&]{return motion->state()==QAbstractAnimation::Stopped;},1200));
+        CHECK(w.findChild<QWidget*>("side")->x()==0 && lists->count()==2);
     }
     const auto first = dir.filePath("晚风.wav");
     CHECK(QDir(dir.path()).mkdir("coast") && QDir(dir.path()).mkdir("summer"));

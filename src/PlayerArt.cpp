@@ -27,12 +27,17 @@ bool applyTitleBarTheme(QWidget& window) {
 }
 #endif
 
-QIcon symbol(Glyph glyph, QColor color) {
+QIcon symbol(Glyph glyph, QColor color, qreal rotation) {
     QPixmap pixmap(96, 96);
     pixmap.fill(Qt::transparent);
     QPainter p(&pixmap);
     p.setRenderHint(QPainter::Antialiasing);
     p.scale(4, 4);
+    if (rotation) {
+        p.translate(12,12);
+        p.rotate(rotation);
+        p.translate(-12,-12);
+    }
     p.setPen(QPen(color, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     auto line = [&](double x, double y, double a, double b) { p.drawLine(QLineF(x,y,a,b)); };
     auto triangle = [&] {
@@ -112,7 +117,22 @@ QIcon symbol(Glyph glyph, QColor color) {
     return icon;
 }
 
-Cover::Cover(QWidget* parent) : QWidget(parent) {
+void ScaledArt::setWidthTransition(qreal progress, int widthChange) {
+    progress_ = progress;
+    widthChange_ = widthChange;
+    update();
+}
+
+qreal ScaledArt::fittedWidth(qreal limit) const {
+    // Interpolate the two fitted sizes so reaching the height limit mid-slide
+    // does not abruptly stop the zoom.
+    const qreal initial = width() - qRound(progress_*widthChange_);
+    const qreal from = std::min(initial,limit);
+    const qreal to = std::min(initial+widthChange_,limit);
+    return std::min(qreal(width()),from + (to-from)*progress_);
+}
+
+Cover::Cover(QWidget* parent) : ScaledArt(parent) {
     auto* layout = new QVBoxLayout(this);
     layout->setSpacing(18);
     placeholder_ = new QLabel("暂无歌曲封面",this);
@@ -147,7 +167,7 @@ void Cover::setImage(const QImage& image, bool hasSong) {
 void Cover::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
-    int s = std::min(width(), height()) - 32;
+    const qreal s = fittedWidth(height()) - 32;
     if (s <= 0) return;
     QRectF box((width()-s)/2., (height()-s)/2., s, s);
     if (art_.isNull()) {
@@ -193,11 +213,13 @@ void Stage::paintEvent(QPaintEvent*) {
 }
 
 void Headphones::sample(const MusicPlayer::Levels& next) {
+    // Scale after normalization so loud passages keep their dynamics.
+    constexpr float visualGain = 2.f;
     bool changed = false;
     auto follow = [&](float& last, float amplitude) {
-        float target = std::min(1.f, std::sqrt(amplitude * 2.3f));
+        const float target = visualGain * std::min(1.f, std::sqrt(amplitude * 2.3f));
         float v = last + (target - last) * (target > last ? .72f : .22f);
-        if (v < .003f) v = 0;
+        if (v < .003f * visualGain) v = 0;
         changed |= last != v;
         last = v;
     };
@@ -211,7 +233,7 @@ void Headphones::sample(const MusicPlayer::Levels& next) {
 void Headphones::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    const qreal scale = std::min(width()/328.,height()/252.);
+    const qreal scale = fittedWidth(height()*328./252.) / 328.;
     p.translate(width()/2.,height()/2.);
     p.scale(scale,scale);
     p.translate(-164,-126);

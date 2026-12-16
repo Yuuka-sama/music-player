@@ -6,7 +6,7 @@
 
 enum class Glyph { Wave, Plus, Library, List, Add, Mic, Prev, Next, Back, Forward,
                    Play, Pause, Left, Right, Volume, Mute, More, Music, Album, Author };
-QIcon symbol(Glyph glyph, QColor color = QColor("#ffedef"));
+QIcon symbol(Glyph glyph, QColor color = QColor("#ffedef"), qreal rotation = 0);
 #ifdef Q_OS_WIN
 bool applyTitleBarTheme(QWidget& window);
 #endif
@@ -14,7 +14,18 @@ bool applyTitleBarTheme(QWidget& window);
 class QLabel;
 class QPushButton;
 
-class Cover : public QWidget {
+class ScaledArt : public QWidget {
+public:
+    using QWidget::QWidget;
+    void setWidthTransition(qreal progress, int widthChange);
+protected:
+    qreal fittedWidth(qreal limit) const;
+private:
+    qreal progress_ = 0;
+    int widthChange_ = 0;
+};
+
+class Cover : public ScaledArt {
 public:
     explicit Cover(QWidget* parent);
     void setImage(const QImage& image, bool hasSong = true);
@@ -38,9 +49,9 @@ private:
     QImage backdrop_;
 };
 
-class Headphones : public QWidget {
+class Headphones : public ScaledArt {
 public:
-    using QWidget::QWidget;
+    using ScaledArt::ScaledArt;
     void sample(const MusicPlayer::Levels& next);
 protected:
     void paintEvent(QPaintEvent*) override;
