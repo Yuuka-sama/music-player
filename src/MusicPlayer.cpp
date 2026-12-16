@@ -1,13 +1,18 @@
 #include "MusicPlayer.h"
 
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef SDL_MAIN_HANDLED
 #define SDL_MAIN_HANDLED
+#endif
 
 #include <SDL.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <iostream>
@@ -44,6 +49,8 @@ struct MusicPlayer::Impl {
 
     // 受 audio_mutex 保护
     size_t audio_queue_bytes = 0;
+    Levels levels;
+    std::atomic<float> volume{1.0f};
 
     double bytes_per_second = 0.0;
     double duration_seconds = 0.0;
@@ -69,6 +76,7 @@ struct MusicPlayer::Impl {
 
     void handleAudioCallback(Uint8* stream, int len) {
         std::unique_lock<std::mutex> lock(audio_mutex);
+        levels = {};
         if (audio_queue.empty()) {
             SDL_memset(stream, 0, len);
             return;
@@ -81,6 +89,27 @@ struct MusicPlayer::Impl {
 
         if (copy_len < (size_t)len) {
             SDL_memset(stream + copy_len, 0, len - copy_len);
+        }
+
+        // Analyse the output block, never the decoder's read-ahead queue.
+        auto* pcm = reinterpret_cast<float*>(stream);
+        const int frames = len / (2 * sizeof(float));
+        const int bins = static_cast<int>(levels.left.size());
+        const float gain = volume.load();
+        for (int i = 0; i < bins; ++i) {
+            const int begin = i * frames / bins;
+            const int end = (i + 1) * frames / bins;
+            float left = 0, right = 0;
+            for (int j = begin; j < end; ++j) {
+                const float l = pcm[2*j] *= gain;
+                const float r = pcm[2*j+1] *= gain;
+                left += l*l;
+                right += r*r;
+            }
+            if (end > begin) {
+                levels.left[i] = std::sqrt(left / (end - begin));
+                levels.right[i] = std::sqrt(right / (end - begin));
+            }
         }
 
         if (buf.size() > copy_len) {
@@ -97,17 +126,20 @@ struct MusicPlayer::Impl {
         audio_queue = std::queue<std::vector<uint8_t>>();
         pending_buffer.clear();
         audio_queue_bytes = 0;
+        levels = {};
     }
 
     double getPositionSeconds() {
         std::lock_guard<std::mutex> lock(audio_mutex);
         uint64_t written = total_written_bytes.load();
-        size_t pending = audio_queue_bytes + pending_buffer.size();
+        // Only complete, queued blocks are counted in total_written_bytes.
+        size_t pending = audio_queue_bytes;
         if (bytes_per_second <= 0.0) return 0.0;
         return (written > pending) ? (double)(written - pending) / bytes_per_second : 0.0;
     }
 
     void requestSeek(double target) {
+        std::lock_guard<std::mutex> lock(audio_mutex);
         if (target < 0.0) target = 0.0;
         if (duration_seconds > 0.0 && target > duration_seconds) target = duration_seconds;
         seek_target_seconds.store(target);
@@ -249,6 +281,7 @@ struct MusicPlayer::Impl {
                     std::cerr << "swr_convert error" << std::endl;
                     break;
                 }
+                if (converted == 0) continue;
                 out_ptr = out_buf.data();
                 int out_bytes = av_samples_get_buffer_size(
                     nullptr, 2, converted, AV_SAMPLE_FMT_FLT, 1);
@@ -258,10 +291,10 @@ struct MusicPlayer::Impl {
 
                 while (pending_buffer.size() >= CHUNK_SIZE) {
                     audio_cv.wait(lock, [this] {
-                        return quit.load() || seek_requested.load() || paused.load() ||
-                               audio_queue.size() < MAX_QUEUE_SIZE;
+                        return quit.load() || seek_requested.load() ||
+                               (!paused.load() && audio_queue.size() < MAX_QUEUE_SIZE);
                     });
-                    if (quit.load() || seek_requested.load() || paused.load()) break;
+                    if (quit.load() || seek_requested.load()) break;
 
                     std::vector<uint8_t> chunk(
                         pending_buffer.begin(), pending_buffer.begin() + CHUNK_SIZE);
@@ -271,7 +304,7 @@ struct MusicPlayer::Impl {
                     audio_queue.push(std::move(chunk));
                 }
 
-                if (quit.load() || seek_requested.load() || paused.load()) break;
+                if (quit.load() || seek_requested.load()) break;
             }
 
             av_packet_unref(packet);
@@ -281,8 +314,8 @@ struct MusicPlayer::Impl {
         av_frame_free(&frame);
         av_packet_free(&packet);
 
-        thread_running = false;
         started = false;
+        thread_running = false;
     }
 };
 
@@ -450,7 +483,10 @@ void MusicPlayer::play() {
 
     if (d.thread_running.load()) {
         // 已在线程中，可能是暂停状态，直接恢复
-        d.paused = false;
+        {
+            std::lock_guard<std::mutex> lock(d.audio_mutex);
+            d.paused = false;
+        }
         SDL_PauseAudioDevice(d.audio_device, 0);
         d.audio_cv.notify_all();
         return;
@@ -473,25 +509,21 @@ void MusicPlayer::pause() {
     if (!impl_ || !impl_->opened || !impl_->started) return;
 
     Impl& d = *impl_;
-    if (!d.paused.load()) {
-        double pos = d.getPositionSeconds();
-        d.paused = true;
-        SDL_PauseAudioDevice(d.audio_device, 1);
-        d.seek_target_seconds.store(pos);
-        d.seek_requested = true;
-        d.audio_cv.notify_all();
-    } else {
-        d.paused = false;
-        SDL_PauseAudioDevice(d.audio_device, 0);
-        d.audio_cv.notify_all();
-    }
+    SDL_PauseAudioDevice(d.audio_device, 1);
+    std::lock_guard<std::mutex> lock(d.audio_mutex);
+    d.paused = true;
+    d.levels = {};
+    d.audio_cv.notify_all();
 }
 
 void MusicPlayer::stop() {
     if (!impl_) return;
 
     Impl& d = *impl_;
-    d.quit = true;
+    {
+        std::lock_guard<std::mutex> lock(d.audio_mutex);
+        d.quit = true;
+    }
     if (d.audio_device) {
         SDL_PauseAudioDevice(d.audio_device, 1);
     }
@@ -536,4 +568,13 @@ double MusicPlayer::getPosition() const {
 
 double MusicPlayer::getDuration() const {
     return impl_ ? impl_->duration_seconds : 0.0;
+}
+
+MusicPlayer::Levels MusicPlayer::levels() const {
+    std::lock_guard<std::mutex> lock(impl_->audio_mutex);
+    return impl_->levels;
+}
+
+void MusicPlayer::setVolume(float gain) {
+    impl_->volume = std::clamp(gain, 0.0f, 1.0f);
 }

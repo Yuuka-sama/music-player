@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 
@@ -43,6 +44,13 @@ public:
 
     // 音频总时长（秒），未知时返回 0。
     double getDuration() const;
+
+    // 左右声道最近一次实际输出的分段均方根振幅。
+    struct Levels {
+        std::array<float, 32> left{}, right{};
+    };
+    Levels levels() const;
+    void setVolume(float gain);
 
 private:
     struct Impl;
